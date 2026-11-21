@@ -419,6 +419,7 @@ import {
   type CachingDetectionContext,
 } from "../services/compression/cachingAware.ts";
 import { runLiveZoneCompression } from "./chatCore/liveZoneCompression.ts";
+import { shouldRunLiveZoneLane } from "./chatCore/liveZoneGate.ts";
 import { prepareWebSearchFallbackBody } from "../services/webSearchFallback.ts";
 import { prepareWebFetchFallbackBody } from "../services/webFetchInterception.ts";
 import { resolveInterceptSearch, resolveInterceptFetch } from "@/lib/db/interceptionRules";
@@ -2141,9 +2142,10 @@ async function handleChatCoreInner({
           compressionInputBody,
           cacheCtx
         );
-        const useLiveZone =
-          compressionConfig.liveZone?.enabled === true ||
-          (preserveRawPrefixOnMiss && isOpenCodeLane(provider));
+        const useLiveZone = shouldRunLiveZoneLane(
+          compressionConfig,
+          preserveRawPrefixOnMiss && isOpenCodeLane(provider)
+        );
         const compressionPrincipalId = apiKeyInfo?.id ? String(apiKeyInfo.id) : undefined;
         const compressionOptions = {
           model: effectiveModel,
