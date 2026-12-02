@@ -21,6 +21,7 @@ import {
   type ProviderCredentials,
 } from "./base.ts";
 import { CODEX_CHAT_DEFAULT_INSTRUCTIONS } from "../config/codexInstructions.ts";
+import { hoistOpenAIResponsesInstructionsToInput } from "./default/openaiResponsesInstructions.ts";
 import { FETCH_BODY_TIMEOUT_MS, HTTP_STATUS, PROVIDERS } from "../config/constants.ts";
 import { readCodexPeekChunk, buildCodexTimeoutSafePassthroughBody } from "./codex/bodyTimeout.ts";
 import { stripCodexPassthroughRejectedParams } from "./codex/stripPassthroughRejectedParams.ts";
@@ -1479,6 +1480,21 @@ export class CodexExecutor extends BaseExecutor {
         (typeof body.instructions === "string" && body.instructions.trim() === ""))
     ) {
       body.instructions = CODEX_CHAT_DEFAULT_INSTRUCTIONS;
+    }
+
+    // #20846 follow-up: GPT-6.x never caches the top-level `instructions` field, so a
+    // request that keeps the prompt there bills it as fresh input on every turn — for the
+    // translated path that is always the case, since we inject CODEX_CHAT_DEFAULT_INSTRUCTIONS
+    // above. Move it into `input` as the leading developer message (same treatment the OpenAI
+    // executor applies) so it joins the cacheable prefix.
+    // shortcut: compact requests keep `instructions`, since the replacement history they
+    // return echoes the leading developer message back and would duplicate the prompt.
+    if (!isCompactRequest) {
+      const hoisted = hoistOpenAIResponsesInstructionsToInput(body) as Record<string, unknown>;
+      if (hoisted !== body) {
+        body.input = hoisted.input as typeof body.input;
+        delete body.instructions;
+      }
     }
 
     // Store: regular Codex Responses rejects store=true with
