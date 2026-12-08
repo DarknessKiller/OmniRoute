@@ -233,7 +233,6 @@ export async function GET(
     // catalog. Visibility never depends on the provider being listed under Blocked Providers.
     // `includeHidden=true` wins over both for config surfaces that must render hidden rows.
     const { searchParams } = new URL(request.url);
-    const { searchParams } = new URL(request.url);
     const includeHidden = searchParams.get("includeHidden") === "true";
     const preview = searchParams.get("preview") === "true";
     const excludeHidden =
