@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { getByteplusBaseUrl } from "@omniroute/open-sse/config/byteplus.ts";
 import { FalClient } from "@omniroute/open-sse/handlers/fal/client";
 import { runWithProxyContext } from "@omniroute/open-sse/utils/proxyFetch";
 import { isFalNativeEnabled } from "@/shared/utils/featureFlags";
@@ -10,6 +11,7 @@ import {
 } from "@/lib/db/codexConnectionFences";
 import {
   getProviderConnectionFamilyIds,
+  resolveProviderId,
   isClaudeCodeCompatibleProvider,
   isAnthropicCompatibleProvider,
   isOpenAICompatibleProvider,
@@ -47,6 +49,10 @@ import {
 import { getStaticQoderModels } from "@omniroute/open-sse/services/qoderCli.ts";
 import { getCodexDiscoveryMode } from "@/shared/services/codexDiscoveryPolicy";
 import { deriveConfigFromRegistryModelsUrl } from "./discoveryConfig";
+import {
+  buildDotHooshConnectionModelsResponse,
+  buildDotHooshPublicModelsResponse,
+} from "./discovery/dothoosh";
 import { recordDiscoveryOutcome } from "./discovery/discoveryOutcome";
 import {
   buildTokenPlanCatalogRequest,
@@ -112,7 +118,9 @@ import {
   isAutoFetchModelsEnabled,
   persistDiscoveredModels,
   persistNonEmptyDiscoveredModels,
+  prepareDiscoveredModels,
 } from "@/lib/providerModels/modelDiscovery";
+import { selectModelsForImport } from "@/shared/utils/freeModels";
 import { buildProviderModelsUrl, getDiscoveryClientVersionOptions } from "./discoveryClientVersion";
 import { shouldKeepStoredCodexCatalog } from "./codexDegradedGuard";
 import { getAdobeModels } from "./adobeFireflyDiscovery";
@@ -186,9 +194,31 @@ import {
 } from "./modelRouteProjection";
 import { isCustomJsonProviderData } from "@omniroute/open-sse/utils/customJson.ts";
 
-/**
- * GET /api/providers/[id]/models - Get models list from provider
- */
+function supportsModelDiscoveryPreview(provider: string): boolean {
+  return (
+    isOpenAICompatibleProvider(provider) ||
+    (isAnthropicCompatibleProvider(provider) && !isClaudeCodeCompatibleProvider(provider))
+  );
+}
+
+function prepareModelDiscoveryPreview(provider: string, models: unknown, providerData: unknown) {
+  const candidates = Array.isArray(models)
+    ? models.map((model: unknown) => (typeof model === "string" ? { id: model } : asRecord(model)))
+    : [];
+  const { models: eligibleModels, freeFilterEmpty } = selectModelsForImport(
+    provider,
+    candidates,
+    Boolean(asRecord(providerData).importFreeModelsOnly)
+  );
+  return { models: prepareDiscoveredModels(provider, eligibleModels), freeFilterEmpty };
+}
+
+function getConfiguredModelsPath(providerData: unknown): string | null {
+  const path = toNonEmptyString(asRecord(providerData).modelsPath);
+  return path?.startsWith("/") ? path : null;
+}
+
+/** GET /api/providers/[id]/models — discover models from a provider. */
 export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> | { id: string } }
@@ -203,13 +233,15 @@ export async function GET(
     // catalog. Visibility never depends on the provider being listed under Blocked Providers.
     // `includeHidden=true` wins over both for config surfaces that must render hidden rows.
     const { searchParams } = new URL(request.url);
+    const { searchParams } = new URL(request.url);
     const includeHidden = searchParams.get("includeHidden") === "true";
+    const preview = searchParams.get("preview") === "true";
     const excludeHidden =
       !includeHidden &&
       (searchParams.get("excludeHidden") === "true" ||
         isFeatureFlagEnabled("ENFORCE_HIDDEN_MODELS"));
-    const excludeCustom = searchParams.get("excludeCustom") === "true";
-    const refresh = searchParams.get("refresh") === "true";
+    const excludeCustom = preview || searchParams.get("excludeCustom") === "true";
+    const refresh = preview || searchParams.get("refresh") === "true";
     const includeCandidates = searchParams.get("includeCandidates") === "true";
     const chatOnly =
       searchParams.get("chatOnly") === "true" ||
@@ -221,6 +253,9 @@ export async function GET(
         ? connection.provider
         : null;
     const noAuthProviderId = resolveNoAuthProviderId(id, connectionProvider);
+    if (preview && !supportsModelDiscoveryPreview(connectionProvider ?? "")) {
+      return errorResponse(400, "Model discovery preview is available for compatible nodes only");
+    }
 
     // No-auth providers may persist a connection row solely for fingerprints
     // and account-proxy metadata. That row must not turn public model discovery
@@ -235,6 +270,9 @@ export async function GET(
     }
 
     if (!connection) {
+      if (resolveProviderId(id) === "dothoosh") {
+        return await buildDotHooshPublicModelsResponse(refresh, excludeHidden);
+      }
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
     }
 
@@ -254,6 +292,7 @@ export async function GET(
       return NextResponse.json({ error: "Invalid connection provider" }, { status: 400 });
     }
     const usesCuratedModelsOnly = providerUsesCuratedModelsOnly(provider);
+    const isDotHoosh = provider === "dothoosh";
     if (provider === "chatgpt") return buildChatGptModelsResponse(connection, excludeHidden);
 
     // Resolve proxy for this provider (provider-level → global → direct)
@@ -274,7 +313,10 @@ export async function GET(
             model &&
             typeof model === "object" &&
             typeof model.id === "string" &&
-            !(usesCuratedModelsOnly && isDiscoveryImportedCustomSource(model.source))
+            !(
+              (usesCuratedModelsOnly || isDotHoosh) &&
+              isDiscoveryImportedCustomSource(model.source)
+            )
               ? [model]
               : []
           );
@@ -325,7 +367,7 @@ export async function GET(
       // Keep the outcome of this discovery: the response carrying it is gone on
       // the next read. The outcome is read from the public payload, so it
       // carries the same reason the caller sees.
-      recordDiscoveryOutcome(publicPayload);
+      if (!preview) recordDiscoveryOutcome(publicPayload);
       return NextResponse.json(publicPayload, statusConfig);
     };
 
@@ -384,7 +426,8 @@ export async function GET(
     // use the synced list as the authoritative source instead of static models.
     let providerSyncedModels: ReturnType<typeof toDiscoveryCatalogModel>[] | null = null;
     try {
-      const allSynced = usesCuratedModelsOnly ? [] : await getSyncedAvailableModels(provider);
+      const allSynced =
+        usesCuratedModelsOnly || isDotHoosh ? [] : await getSyncedAvailableModels(provider);
       const selectableSynced = filterModelsForRoute(provider, allSynced, chatOnly);
       if (selectableSynced.length > 0) {
         providerSyncedModels = selectableSynced.map((model) => toDiscoveryCatalogModel(model));
@@ -520,6 +563,14 @@ export async function GET(
       warning?: string,
       extraPayload: Record<string, unknown> = {}
     ) => {
+      if (preview) {
+        return buildResponse({
+          provider,
+          connectionId,
+          ...prepareModelDiscoveryPreview(provider, models, connection.providerSpecificData),
+          source: "api",
+        });
+      }
       const discoveredModels = await persistNonEmptyDiscoveredModels(
         provider,
         connectionId,
@@ -566,6 +617,21 @@ export async function GET(
         })
       );
     };
+
+    if (isDotHoosh) {
+      return (
+        maybeReturnCachedDiscovery() ??
+        maybeReturnAutoFetchDisabled() ??
+        (await buildDotHooshConnectionModelsResponse({
+          apiKey,
+          connectionId,
+          cached: cachedDiscoveryModels,
+          signal: request.signal,
+          respond: buildResponse,
+          persistAndRespond: buildApiDiscoveryResponse,
+        }))
+      );
+    }
 
     if (provider === "reka") {
       // reka has no remote model-discovery endpoint — the local catalog is the
@@ -903,10 +969,15 @@ export async function GET(
         isLocalOpenAIStyleProvider(provider) || isNamedOpenAIStyleProvider(provider)
           ? getRegistryEntry(provider)
           : null;
-      const rawBaseUrl =
-        getProviderBaseUrl(connection.providerSpecificData, provider) ||
+      const customBaseUrl = getProviderBaseUrl(connection.providerSpecificData, provider);
+      const byteplusBaseUrl =
+        provider === "byteplus" && !customBaseUrl
+          ? getByteplusBaseUrl(asRecord(connection.providerSpecificData).endpointMode)
+          : null;
+      const baseUrl =
+        customBaseUrl ||
+        byteplusBaseUrl ||
         (typeof registryEntry?.baseUrl === "string" ? registryEntry.baseUrl : null);
-      const baseUrl = rawBaseUrl;
       if (!baseUrl) {
         const fallback = buildDiscoveryFallbackResponse({
           cacheWarning: "Base URL unavailable — using cached catalog",
@@ -943,11 +1014,9 @@ export async function GET(
       }
 
       // T39: Try multiple endpoint formats
-      const endpoints = [
-        `${base}/v1/models`,
-        `${base}/models`,
-        `${baseUrl.replace(/\/$/, "")}/models`, // Original fallback
-      ];
+      const endpoints = byteplusBaseUrl
+        ? [`${byteplusBaseUrl}/models`]
+        : [`${base}/v1/models`, `${base}/models`, `${baseUrl.replace(/\/$/, "")}/models`];
 
       // #8347: opt-in `client_version` query param on the model-LIST request only (never on
       // any inference URL, and never on this path by default) — see discoveryClientVersion.ts.
@@ -955,8 +1024,13 @@ export async function GET(
         connection.providerSpecificData
       );
 
-      // Remove duplicates
-      const uniqueEndpoints = [...new Set(endpoints)].map((endpoint) =>
+      const modelsPath = isOpenAICompatibleProvider(provider)
+        ? getConfiguredModelsPath(connection.providerSpecificData)
+        : null;
+      const modelsEndpoints = modelsPath
+        ? [`${baseUrl.replace(/\/+$/, "")}${modelsPath}`]
+        : endpoints;
+      const uniqueEndpoints = [...new Set(modelsEndpoints)].map((endpoint) =>
         buildProviderModelsUrl(endpoint, discoveryClientVersionOptions)
       );
       let models = null;
@@ -2121,7 +2195,7 @@ export async function GET(
 
       // Use modelsPath from provider node if available, otherwise default to /models
       const psd = asRecord(connection.providerSpecificData);
-      const modelsPath = toNonEmptyString(psd.modelsPath) || "/models";
+      const modelsPath = getConfiguredModelsPath(psd) || "/models";
       const url = `${baseUrl}${modelsPath}`;
       const token = accessToken || apiKey;
       let response: Response;
