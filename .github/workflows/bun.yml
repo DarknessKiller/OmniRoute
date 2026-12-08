@@ -39,7 +39,10 @@ jobs:
 
       # Installs the `bun` devDependency (the pinned binary) along with the rest of
       # the tree — no setup-bun step, version comes from package.json + lockfile.
+      # The action installs with --ignore-scripts; this profile runs bun's install.js.
       - uses: ./.github/actions/npm-ci-retry
+        with:
+          install-scripts-profile: ci-bun-gates
 
       - name: Verify Bun matches the pinned version
         run: |
