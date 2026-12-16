@@ -44,26 +44,13 @@ The safest mode — formatting cleanup. Its tool-result truncation is lossy, so 
 path (no `allow-lossy`, `engine:lite` or named-combo opt-in) runs lite with
 `compressToolResults: false`: tool results reach the provider unchanged.
 
-`compressToolResults` caps every tool result, the newest included, and only when it first
-arrives. The cap never moves afterwards, so the bytes a provider already cached stay identical
-on every later turn and the cached prefix keeps hitting. (Deferring the cut to a later turn was
-the old behaviour: the message changed bytes after it had been sent, and the cached prefix from
-that message onward was invalidated — measured on a 20-turn Claude Code session: 49,855
-re-billed tokens, 2.8× the tokens the step saved.) A concatenated multi-file read (`--- path ---`,
-`=== path ===`, `<file path=…>`, `path/to/file:`) is capped per file rather than as one blob, so one large
-file cannot consume the budget and hide the files after it. Because the cut is arrival-scoped, the live
-zone (see Prefix stability, below) is not needed for it; the live zone still freezes the prefix
-for the position-dependent presets (aggressive, adaptive, max-tokens). Without a request opt-in
-the lossy step stays off (`compressToolResults: false`, the default) for cache-sensitive
-clients.
-
-| Technique                | Description                                                                 |
-| ------------------------ | --------------------------------------------------------------------------- |
-| `collapseWhitespace`     | Merge consecutive blank lines and trailing spaces                           |
-| `dedupSystemPrompt`      | Remove duplicate system messages                                            |
-| `compressToolResults`    | Cap tool results when they first arrive (lossy: only with a request opt-in) |
-| `removeRedundantContent` | Strip repeated instructions                                                 |
-| `replaceImageUrls`       | Shorten base64 image data URIs                                              |
+| Technique                | Description                                                                       |
+| ------------------------ | --------------------------------------------------------------------------------- |
+| `collapseWhitespace`     | Merge consecutive blank lines and trailing spaces                                 |
+| `dedupSystemPrompt`      | Remove duplicate system messages                                                  |
+| `compressToolResults`    | Truncate earlier tool results to the lite cap (lossy: only with a request opt-in) |
+| `removeRedundantContent` | Strip repeated instructions                                                       |
+| `replaceImageUrls`       | Shorten base64 image data URIs                                                    |
 
 **Best for:** Always-on usage, safety-critical workflows.
 
@@ -413,28 +400,6 @@ triggers the downgrade, and markers alone never do (marker detection feeds cache
 telemetry, not the strategy decision).
 
 OpenRouter counts as a caching provider only for `anthropic/*` models: Claude Code requests keep their `cache_control` breakpoints (4 at most) and the guard protects the prefix, while every other OpenRouter family (`openai/`, `google/`, `qwen/`, …) stays stripped and unguarded.
-
-#### Prefix stability (rolling breakpoints)
-
-A provider matches a cached prefix by content, not by where the breakpoint sits — but the
-breakpoint decides which prefix is cached **at all**. When a client moves its breakpoint every
-turn (Claude Code marks the second-to-last message), a transform that behaves differently on a
-marked block produces a body whose early messages change as the marker advances. The provider
-then matches only up to the last breakpoint that still matches — usually the system prompt — and
-re-bills everything after it.
-
-Compression therefore has to stay a **pure function of the content**: `cache_control` is
-metadata that is carried through untouched, never a reason to skip a block. That rule binds the
-per-message engines; `session-dedup` (a repeat is elided on arrival against an earlier copy,
-so the output depends on the rest of the conversation), `read-lifecycle` (only after a later
-read/write touches the same path) and progressive aging (turn distance) are not functions of
-the message alone, which is why those ids are outside the deterministic memo whitelist
-(`open-sse/services/compression/resultMemo.ts:59`).
-`open-sse/services/compression/engines/rtk/index.ts` compresses a marked `tool_result` exactly
-like an unmarked one for this reason (regression:
-`tests/unit/compression/rtk-cache-control-preserve.test.ts`), and the live zone
-(`liveZone.ts`) enforces the same rule one level up by reusing a frozen, byte-stable prefix and
-overlaying only the current request's markers.
 
 ### Progressive Aging
 
