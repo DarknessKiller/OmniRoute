@@ -1,6 +1,7 @@
 import { isVisionModelId } from "@/shared/constants/visionModels";
 import type { CompressionResult, CompressionMode } from "./types.ts";
 import { createCompressionStats } from "./stats.ts";
+import { isResponsesToolOutputMessage } from "./bodyAdapter.ts";
 
 interface Message {
   role: string;
@@ -243,9 +244,8 @@ function splitMultiFileRead(text: string): string[] | null {
  * consume the budget and hide the others. Sections are byte-exact slices that join back to the
  * original text.
  *
- * The cut happens once, when the content first arrives: a provider prompt cache only hits on
- * identical bytes, so rewriting a result an earlier turn already sent re-bills the history as
- * cache creation. An already-marked result is therefore returned untouched.
+ * The cap is idempotent: an already-marked result is returned untouched so a second pass
+ * over its own output returns the same bytes.
  */
 function truncateToolText(text: string, maxLength: number): string {
   if (text.endsWith(TRUNCATION_MARKER)) return text;
@@ -338,10 +338,26 @@ export function compressToolResults(
 } {
   if (!body.messages) return { body, applied: false };
   const MAX_TOOL_LENGTH = resolveLiteMaxToolLength(options.maxToolLength);
-  // Every tool result is capped, the newest included: cutting on arrival keeps the bytes the
-  // provider already cached identical on every later turn.
+  // Results of the latest tool calls (after the last assistant message) are
+  // what the model asked for this turn. Cutting them makes it re-read the same
+  // file forever, since every re-read is cut again.
+  const lastAssistant = body.messages.findLastIndex((msg) => msg.role === "assistant");
+  // An OpenAI Responses API tool turn carries no assistant message — the call and its
+  // output arrive as top-level items — so the trailing Responses outputs are this turn's.
+  let trailingToolStart = body.messages.length;
+  while (
+    trailingToolStart > 0 &&
+    isResponsesToolOutputMessage(body.messages[trailingToolStart - 1])
+  ) {
+    trailingToolStart -= 1;
+  }
+  const currentTurnStart = Math.min(
+    lastAssistant === -1 ? body.messages.length : lastAssistant + 1,
+    trailingToolStart
+  );
   let applied = false;
-  const messages = body.messages.map((msg) => {
+  const messages = body.messages.map((msg, index) => {
+    if (index >= currentTurnStart) return msg;
     if (msg.role === "tool" && typeof msg.content === "string") {
       if (msg.content.length <= MAX_TOOL_LENGTH) return msg;
       const capped = truncateToolText(msg.content, MAX_TOOL_LENGTH);
