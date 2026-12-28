@@ -90,6 +90,36 @@ test("multi-file result is elided per file, not as one blob", () => {
   }
 });
 
+test("multi-file result caps each file under maxChars, not as one blob", () => {
+  const blob = ["a.ts", "b.ts", "c.ts"]
+    .map(
+      (name) =>
+        `--- ${name} ---\n` +
+        Array.from({ length: 40 }, (_, i) => `${name}:${i} ${"x".repeat(20)}`).join("\n")
+    )
+    .join("\n");
+  const { text, truncated } = smartTruncate(blob, { maxLines: 0, maxChars: 900 });
+  assert.equal(truncated, true);
+  assert.ok(text.length <= 900);
+  for (const name of ["a.ts", "b.ts", "c.ts"]) {
+    assert.ok(text.includes(`--- ${name} ---`), `header for ${name} must survive`);
+  }
+});
+
+test("MCP path: headers split multi-file results per file", () => {
+  const blob = ["a.ts", "b.ts", "c.ts"]
+    .map((name) => `${name}:\n` + Array.from({ length: 60 }, (_, i) => `${name}:${i}`).join("\n"))
+    .join("\n");
+  const { text } = smartTruncate(blob, {
+    maxLines: 90,
+    preserveHead: 10,
+    preserveTail: 10,
+  });
+  for (const name of ["a.ts", "b.ts", "c.ts"]) {
+    assert.ok(text.includes(`${name}:`), `header for ${name} must survive`);
+  }
+});
+
 test("single-file content is never split by the header detector", () => {
   assert.equal(splitFileSegments("--- a.ts ---\nline\nline"), null);
   assert.equal(splitFileSegments("---\nfrontmatter: true\n---\nbody"), null);

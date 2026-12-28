@@ -16,12 +16,27 @@ export interface SmartTruncateOptions {
  */
 const FILE_HEADER_RE = /^(?:-{3}[ \t]+\S.*-{3}|={3}[ \t]+\S.*={3}|<file[ \t][^>]*>)[ \t]*$/;
 
+/** Path-shaped `path:` header line from an MCP filesystem `read_multiple_files` result. */
+function isFilePathHeaderLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.endsWith(":") || trimmed.endsWith("::")) return false;
+  const path = trimmed.slice(0, -1).trim();
+  if (!path || path.length > 1024) return false;
+  if (path.includes("://") || path.startsWith("//")) return false;
+  if (/[\n\r\t|<>*?]/.test(path)) return false;
+  return /[/\\]/.test(path) || (path.includes(".") && !/[ \t]/.test(path));
+}
+
+function isFileHeader(line: string): boolean {
+  return FILE_HEADER_RE.test(line.trim()) || isFilePathHeaderLine(line);
+}
+
 /** Split a concatenated multi-file result into segments; `null` when it is not one. */
 export function splitFileSegments(text: string): string[][] | null {
   const lines = text.split(/\r?\n/);
   const starts: number[] = [];
   for (let index = 0; index < lines.length; index++) {
-    if (FILE_HEADER_RE.test(lines[index].trim())) starts.push(index);
+    if (isFileHeader(lines[index])) starts.push(index);
   }
   if (starts.length < 2) return null;
   const segments: string[][] = [];
@@ -70,17 +85,19 @@ function truncate(
   // Multi-file results are elided PER FILE. Truncating the concatenation as one blob keeps the
   // head and tail of the whole thing, which is the first file and the last file — every file in
   // between disappears without even its header surviving, so the reader cannot tell it was there.
-  const segments = overLineLimit && allowSplit ? splitFileSegments(text) : null;
+  const segments = (overLineLimit || overCharLimit) && allowSplit ? splitFileSegments(text) : null;
   if (segments) {
-    const budget = Math.max(3, Math.floor(maxLines / segments.length));
-    const keep = Math.max(1, Math.floor(budget / 3));
+    const lineBudget = maxLines > 0 ? Math.max(3, Math.floor(maxLines / segments.length)) : 0;
+    const charBudget = maxChars > 0 ? Math.max(1, Math.floor(maxChars / segments.length)) : 0;
+    const keep = Math.max(1, Math.floor(lineBudget / 3));
     const parts = segments.map((segment) =>
       truncate(
         segment.join("\n"),
         {
-          maxLines: budget,
-          preserveHead: keep,
-          preserveTail: keep,
+          maxLines: lineBudget,
+          maxChars: charBudget,
+          preserveHead: lineBudget > 0 ? keep : preserveHead,
+          preserveTail: lineBudget > 0 ? keep : preserveTail,
           priorityPatterns: options.priorityPatterns,
         },
         false
